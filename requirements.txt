@@ -1,0 +1,9 @@
+langgraph>=0.2.0
+pydantic>=2.7
+psycopg[binary]>=3.2
+streamlit>=1.37
+pandas>=2.2
+groq>=0.9
+python-dotenv>=1.0
+sqlglot>=25.0
+PyYAML>=6.0

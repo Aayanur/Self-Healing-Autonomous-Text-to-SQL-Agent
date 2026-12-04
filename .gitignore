@@ -1,0 +1,16 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+query_store.json
+csm.yaml
+
+# Generated build and QA artifacts
+.pptx-build/
+.pptx-output/
+.report_assets/
+.report_qa_01/
+
+# Local editor/temp files and packaged database copy
+tempCodeRunnerFile.py
+sakila-db.zip

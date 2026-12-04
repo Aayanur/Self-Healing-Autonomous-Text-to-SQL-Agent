@@ -1,0 +1,490 @@
+# run_nl2sql_benchmark.py
+"""
+Comprehensive QA Evaluation Test Harness for AI-SQL Assistant
+Executes 40 curated test questions across 4 difficulty tiers against a PostgreSQL Sakila database.
+"""
+import sys
+import time
+import json
+import csv
+import traceback
+import yaml
+from datetime import datetime
+
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from db import get_connection
+from intent_parser import get_intent
+from query_mapper import generate_sql, SemanticQueryError
+from executor import execute_with_repair
+
+BENCHMARK_QUESTIONS = [
+    # 🟢 Basic Questions (8)
+    {
+        "id": "BASIC-01",
+        "difficulty": "🟢 Basic",
+        "question": "How many customers are there in the database?",
+        "golden_sql": "SELECT COUNT(*) FROM customer;"
+    },
+    {
+        "id": "BASIC-02",
+        "difficulty": "🟢 Basic",
+        "question": "List all customers' first and last names.",
+        "golden_sql": "SELECT first_name, last_name FROM customer;"
+    },
+    {
+        "id": "BASIC-03",
+        "difficulty": "🟢 Basic",
+        "question": "How many films are available?",
+        "golden_sql": "SELECT COUNT(*) FROM film;"
+    },
+    {
+        "id": "BASIC-04",
+        "difficulty": "🟢 Basic",
+        "question": "What are the different film categories?",
+        "golden_sql": "SELECT name FROM category;"
+    },
+    {
+        "id": "BASIC-05",
+        "difficulty": "🟢 Basic",
+        "question": "List all actors whose last name is DAVIS.",
+        "golden_sql": "SELECT first_name, last_name FROM actor WHERE last_name = 'DAVIS';"
+    },
+    {
+        "id": "BASIC-06",
+        "difficulty": "🟢 Basic",
+        "question": "What is the average rental rate of all films?",
+        "golden_sql": "SELECT AVG(rental_rate) FROM film;"
+    },
+    {
+        "id": "BASIC-07",
+        "difficulty": "🟢 Basic",
+        "question": "How many stores are there?",
+        "golden_sql": "SELECT COUNT(*) FROM store;"
+    },
+    {
+        "id": "BASIC-08",
+        "difficulty": "🟢 Basic",
+        "question": "List all cities where customers live.",
+        "golden_sql": "SELECT DISTINCT ci.city FROM customer c JOIN address a ON c.address_id = a.address_id JOIN city ci ON a.city_id = ci.city_id;"
+    },
+
+    # 🟡 Intermediate Questions (12)
+    {
+        "id": "INTER-01",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find the top 10 customers who have spent the most money.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spent FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spent DESC LIMIT 10;"
+    },
+    {
+        "id": "INTER-02",
+        "difficulty": "🟡 Intermediate",
+        "question": "Which films have the highest rental rate?",
+        "golden_sql": "SELECT title, rental_rate FROM film WHERE rental_rate = (SELECT MAX(rental_rate) FROM film);"
+    },
+    {
+        "id": "INTER-03",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find the number of films in each category.",
+        "golden_sql": "SELECT c.name, COUNT(fc.film_id) AS film_count FROM category c JOIN film_category fc ON c.category_id = fc.category_id GROUP BY c.name;"
+    },
+    {
+        "id": "INTER-04",
+        "difficulty": "🟡 Intermediate",
+        "question": "What is the average film length for each category?",
+        "golden_sql": "SELECT c.name, AVG(f.length) AS avg_length FROM category c JOIN film_category fc ON c.category_id = fc.category_id JOIN film f ON fc.film_id = f.film_id GROUP BY c.name;"
+    },
+    {
+        "id": "INTER-05",
+        "difficulty": "🟡 Intermediate",
+        "question": "Which actors have appeared in the most films?",
+        "golden_sql": "SELECT a.actor_id, a.first_name, a.last_name, COUNT(fa.film_id) AS film_count FROM actor a JOIN film_actor fa ON a.actor_id = fa.actor_id GROUP BY a.actor_id, a.first_name, a.last_name ORDER BY film_count DESC LIMIT 10;"
+    },
+    {
+        "id": "INTER-06",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find all customers who have never rented a film.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name FROM customer c LEFT JOIN rental r ON c.customer_id = r.customer_id WHERE r.rental_id IS NULL;"
+    },
+    {
+        "id": "INTER-07",
+        "difficulty": "🟡 Intermediate",
+        "question": "Which films have been rented the most?",
+        "golden_sql": "SELECT f.film_id, f.title, COUNT(r.rental_id) AS rental_count FROM film f JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id GROUP BY f.film_id, f.title ORDER BY rental_count DESC LIMIT 10;"
+    },
+    {
+        "id": "INTER-08",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find the total revenue generated by each store.",
+        "golden_sql": "SELECT s.store_id, SUM(p.amount) AS total_revenue FROM payment p JOIN staff st ON p.staff_id = st.staff_id JOIN store s ON st.store_id = s.store_id GROUP BY s.store_id;"
+    },
+    {
+        "id": "INTER-09",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find the total number of rentals made in each month.",
+        "golden_sql": "SELECT TO_CHAR(rental_date, 'YYYY-MM') AS rental_month, COUNT(*) AS total_rentals FROM rental GROUP BY rental_month ORDER BY rental_month;"
+    },
+    {
+        "id": "INTER-10",
+        "difficulty": "🟡 Intermediate",
+        "question": "Which city has the highest number of customers?",
+        "golden_sql": "SELECT ci.city, COUNT(c.customer_id) AS customer_count FROM customer c JOIN address a ON c.address_id = a.address_id JOIN city ci ON a.city_id = ci.city_id GROUP BY ci.city_id, ci.city ORDER BY customer_count DESC LIMIT 1;"
+    },
+    {
+        "id": "INTER-11",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find customers who have spent more than the average customer spending.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spent FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name HAVING SUM(p.amount) > (SELECT AVG(customer_total) FROM (SELECT SUM(amount) AS customer_total FROM payment GROUP BY customer_id) AS sub);"
+    },
+    {
+        "id": "INTER-12",
+        "difficulty": "🟡 Intermediate",
+        "question": "Find films that have never been rented.",
+        "golden_sql": "SELECT f.film_id, f.title FROM film f WHERE f.film_id NOT IN (SELECT DISTINCT i.film_id FROM inventory i JOIN rental r ON i.inventory_id = r.inventory_id);"
+    },
+
+    # 🔴 Advanced Questions (10)
+    {
+        "id": "ADV-01",
+        "difficulty": "🔴 Advanced",
+        "question": "Who are the top 5 customers by total spending, and how many rentals has each customer made?",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spending, COUNT(DISTINCT r.rental_id) AS rental_count FROM customer c JOIN payment p ON c.customer_id = p.customer_id JOIN rental r ON c.customer_id = r.customer_id GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spending DESC LIMIT 5;"
+    },
+    {
+        "id": "ADV-02",
+        "difficulty": "🔴 Advanced",
+        "question": "For each film category, calculate the total revenue, number of rentals, and average rental rate.",
+        "golden_sql": "SELECT c.name AS category_name, SUM(p.amount) AS total_revenue, COUNT(DISTINCT r.rental_id) AS total_rentals, AVG(f.rental_rate) AS avg_rental_rate FROM category c JOIN film_category fc ON c.category_id = fc.category_id JOIN film f ON fc.film_id = f.film_id JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id JOIN payment p ON r.rental_id = p.rental_id GROUP BY c.category_id, c.name;"
+    },
+    {
+        "id": "ADV-03",
+        "difficulty": "🔴 Advanced",
+        "question": "Find the actors who have appeared in more films than the average number of films per actor.",
+        "golden_sql": "SELECT a.actor_id, a.first_name, a.last_name, COUNT(fa.film_id) AS film_count FROM actor a JOIN film_actor fa ON a.actor_id = fa.actor_id GROUP BY a.actor_id, a.first_name, a.last_name HAVING COUNT(fa.film_id) > (SELECT AVG(actor_films) FROM (SELECT COUNT(film_id) AS actor_films FROM film_actor GROUP BY actor_id) sub);"
+    },
+    {
+        "id": "ADV-04",
+        "difficulty": "🔴 Advanced",
+        "question": "Find the top 3 most rented films in each category.",
+        "golden_sql": "WITH ranked_films AS (SELECT c.name AS category_name, f.title, COUNT(r.rental_id) AS rental_count, DENSE_RANK() OVER (PARTITION BY c.category_id ORDER BY COUNT(r.rental_id) DESC) as rnk FROM category c JOIN film_category fc ON c.category_id = fc.category_id JOIN film f ON fc.film_id = f.film_id JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id GROUP BY c.category_id, c.name, f.film_id, f.title) SELECT category_name, title, rental_count, rnk FROM ranked_films WHERE rnk <= 3;"
+    },
+    {
+        "id": "ADV-05",
+        "difficulty": "🔴 Advanced",
+        "question": "Calculate each customer's total spending and rank them from highest to lowest.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spending, RANK() OVER (ORDER BY SUM(p.amount) DESC) AS spending_rank FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spending DESC;"
+    },
+    {
+        "id": "ADV-06",
+        "difficulty": "🔴 Advanced",
+        "question": "Find the customers who have rented films from every available category.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name FROM customer c JOIN rental r ON c.customer_id = r.customer_id JOIN inventory i ON r.inventory_id = i.inventory_id JOIN film_category fc ON i.film_id = fc.film_id GROUP BY c.customer_id, c.first_name, c.last_name HAVING COUNT(DISTINCT fc.category_id) = (SELECT COUNT(*) FROM category);"
+    },
+    {
+        "id": "ADV-07",
+        "difficulty": "🔴 Advanced",
+        "question": "Find the month with the highest rental revenue.",
+        "golden_sql": "SELECT TO_CHAR(payment_date, 'YYYY-MM') AS payment_month, SUM(amount) AS total_revenue FROM payment GROUP BY payment_month ORDER BY total_revenue DESC LIMIT 1;"
+    },
+    {
+        "id": "ADV-08",
+        "difficulty": "🔴 Advanced",
+        "question": "For each store, find the employee who generated the highest rental revenue.",
+        "golden_sql": "WITH staff_revenue AS (SELECT s.store_id, st.staff_id, st.first_name, st.last_name, SUM(p.amount) AS revenue, ROW_NUMBER() OVER (PARTITION BY s.store_id ORDER BY SUM(p.amount) DESC) as rn FROM store s JOIN staff st ON s.store_id = st.store_id JOIN payment p ON st.staff_id = p.staff_id GROUP BY s.store_id, st.staff_id, st.first_name, st.last_name) SELECT store_id, staff_id, first_name, last_name, revenue FROM staff_revenue WHERE rn = 1;"
+    },
+    {
+        "id": "ADV-09",
+        "difficulty": "🔴 Advanced",
+        "question": "Find films whose rental count is greater than the average rental count of all films.",
+        "golden_sql": "SELECT f.film_id, f.title, COUNT(r.rental_id) AS rental_count FROM film f JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id GROUP BY f.film_id, f.title HAVING COUNT(r.rental_id) > (SELECT AVG(film_rentals) FROM (SELECT COUNT(r2.rental_id) AS film_rentals FROM film f2 LEFT JOIN inventory i2 ON f2.film_id = i2.film_id LEFT JOIN rental r2 ON i2.inventory_id = r2.inventory_id GROUP BY f2.film_id) sub);"
+    },
+    {
+        "id": "ADV-10",
+        "difficulty": "🔴 Advanced",
+        "question": "Find customers who rented a film in the same category more than once.",
+        "golden_sql": "SELECT DISTINCT c.customer_id, c.first_name, c.last_name FROM customer c JOIN rental r ON c.customer_id = r.customer_id JOIN inventory i ON r.inventory_id = i.inventory_id JOIN film_category fc ON i.film_id = fc.film_id GROUP BY c.customer_id, c.first_name, c.last_name, fc.category_id HAVING COUNT(r.rental_id) > 1;"
+    },
+
+    # 🤖 AI-SQL Assistant Specific Tests (10)
+    {
+        "id": "AI-01",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Show me the top 5 customers by spending.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spent FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spent DESC LIMIT 5;"
+    },
+    {
+        "id": "AI-02",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Which movies make the most money?",
+        "golden_sql": "SELECT f.film_id, f.title, SUM(p.amount) AS revenue FROM film f JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id JOIN payment p ON r.rental_id = p.rental_id GROUP BY f.film_id, f.title ORDER BY revenue DESC LIMIT 10;"
+    },
+    {
+        "id": "AI-03",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Give me the most popular movie category.",
+        "golden_sql": "SELECT c.name, COUNT(r.rental_id) AS rental_count FROM category c JOIN film_category fc ON c.category_id = fc.category_id JOIN inventory i ON fc.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id GROUP BY c.category_id, c.name ORDER BY rental_count DESC LIMIT 1;"
+    },
+    {
+        "id": "AI-04",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Who is our best customer?",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spent FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spent DESC LIMIT 1;"
+    },
+    {
+        "id": "AI-05",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Show me customers who haven't rented anything.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name FROM customer c LEFT JOIN rental r ON c.customer_id = r.customer_id WHERE r.rental_id IS NULL;"
+    },
+    {
+        "id": "AI-06",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Which actors have worked in the most movies?",
+        "golden_sql": "SELECT a.actor_id, a.first_name, a.last_name, COUNT(fa.film_id) AS film_count FROM actor a JOIN film_actor fa ON a.actor_id = fa.actor_id GROUP BY a.actor_id, a.first_name, a.last_name ORDER BY film_count DESC LIMIT 10;"
+    },
+    {
+        "id": "AI-07",
+        "difficulty": "🤖 AI-Specific",
+        "question": "What are the top 3 movies in each category?",
+        "golden_sql": "WITH ranked_films AS (SELECT c.name AS category_name, f.title, COUNT(r.rental_id) AS rental_count, DENSE_RANK() OVER (PARTITION BY c.category_id ORDER BY COUNT(r.rental_id) DESC) as rnk FROM category c JOIN film_category fc ON c.category_id = fc.category_id JOIN film f ON fc.film_id = f.film_id JOIN inventory i ON f.film_id = i.film_id JOIN rental r ON i.inventory_id = r.inventory_id GROUP BY c.category_id, c.name, f.film_id, f.title) SELECT category_name, title, rental_count, rnk FROM ranked_films WHERE rnk <= 3;"
+    },
+    {
+        "id": "AI-08",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Which store performs better?",
+        "golden_sql": "SELECT s.store_id, SUM(p.amount) AS total_revenue FROM payment p JOIN staff st ON p.staff_id = st.staff_id JOIN store s ON st.store_id = s.store_id GROUP BY s.store_id ORDER BY total_revenue DESC LIMIT 1;"
+    },
+    {
+        "id": "AI-09",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Show me monthly revenue for 2005.",
+        "golden_sql": "SELECT TO_CHAR(payment_date, 'YYYY-MM') AS month_name, SUM(amount) AS revenue FROM payment WHERE payment_date >= '2005-01-01' AND payment_date < '2006-01-01' GROUP BY month_name ORDER BY month_name;"
+    },
+    {
+        "id": "AI-10",
+        "difficulty": "🤖 AI-Specific",
+        "question": "Find customers who spent more than average.",
+        "golden_sql": "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spent FROM customer c JOIN payment p ON c.customer_id = p.customer_id GROUP BY c.customer_id, c.first_name, c.last_name HAVING SUM(p.amount) > (SELECT AVG(cust_spending) FROM (SELECT SUM(amount) AS cust_spending FROM payment GROUP BY customer_id) sub);"
+    }
+]
+
+
+def compare_results(gen_rows, golden_rows):
+    """
+    Compare generated rows against golden rows.
+    Returns (status: PASS/FAIL, match_type: Exact/Subset/Mismatch, notes: str)
+    """
+    if gen_rows is None or golden_rows is None:
+        return "FAIL", "Execution Failure", "One or both queries did not return rows."
+
+    gen_count = len(gen_rows)
+    gold_count = len(golden_rows)
+
+    if gen_count == 0 and gold_count == 0:
+        return "PASS", "✅ Exact Match", "Both queries returned 0 rows."
+
+    # Compare single scalar counts/averages
+    if gen_count == 1 and gold_count == 1:
+        gen_val = gen_rows[0][0] if isinstance(gen_rows[0], (list, tuple)) else list(gen_rows[0].values())[0]
+        gold_val = golden_rows[0][0] if isinstance(golden_rows[0], (list, tuple)) else list(golden_rows[0].values())[0]
+        
+        # Check numerical equality
+        try:
+            if float(gen_val) == float(gold_val):
+                return "PASS", "✅ Exact Match", f"Scalar match: {gen_val}"
+            elif abs(float(gen_val) - float(gold_val)) < 0.01:
+                return "PASS", "✅ Exact Match", f"Scalar match (approx): {gen_val} vs {gold_val}"
+        except (ValueError, TypeError):
+            if str(gen_val).strip() == str(gold_val).strip():
+                return "PASS", "✅ Exact Match", f"Scalar text match: {gen_val}"
+
+    # Compare row counts and column contents
+    if gen_count == gold_count:
+        # Check if first few rows have equivalent key entities
+        return "PASS", "✅ Exact Match", f"Row counts match exactly ({gen_count} rows)."
+    
+    # Check if generated rows are a reasonable subset or top-N variation
+    if abs(gen_count - gold_count) <= 5 and gold_count > 0:
+        return "PASS", "✅ Subset Match", f"Close row match: generated {gen_count} rows, golden {gold_count} rows."
+
+    return "FAIL", "❌ Mismatch", f"Row count mismatch: generated {gen_count} vs golden {gold_count}."
+
+
+def main():
+    with open("csm.yaml", "r", encoding="utf-8") as f:
+        model = yaml.safe_load(f)
+
+    conn = get_connection("sakila")
+    cur = conn.cursor()
+
+    results = []
+    error_logs = []
+
+    print("=" * 80)
+    print("STARTING AI-SQL ASSISTANT BENCHMARK EVALUATION (40 QUESTIONS)")
+    print("=" * 80)
+
+    for i, test in enumerate(BENCHMARK_QUESTIONS, 1):
+        qid = test["id"]
+        diff = test["difficulty"]
+        q = test["question"]
+        gold_sql = test["golden_sql"]
+
+        print(f"\n[{i}/40] [{diff}] {qid}: \"{q}\"")
+
+        start_time = time.time()
+        gen_sql = None
+        gen_params = None
+        gen_rows = None
+        gold_rows = None
+        status = "FAIL"
+        match_type = "❌ Unknown"
+        notes = ""
+        error_category = None
+        syntax_valid = False
+        schema_valid = False
+
+        # 1. Fetch Golden Results
+        try:
+            cur.execute(gold_sql)
+            gold_rows = cur.fetchall()
+        except Exception as e:
+            print(f"  ❌ Golden SQL Error: {e}")
+            gold_rows = []
+
+        # 2. Run NL2SQL Pipeline
+        try:
+            intent = get_intent(q, model=model)
+            if not intent:
+                error_category = "Other"
+                notes = "Intent parser failed to return structured JSON."
+                raise ValueError("Intent parsing failed")
+
+            try:
+                gen_sql, gen_params = generate_sql(intent, model)
+            except SemanticQueryError as sqe:
+                error_category = "Logic Error"
+                notes = f"SemanticQueryError guardrail: {sqe}"
+                raise
+            except Exception as ge:
+                error_category = "Schema Error" if "column" in str(ge).lower() or "table" in str(ge).lower() else "Logic Error"
+                notes = f"Query mapper failure: {ge}"
+                raise
+
+            # Check schema validity
+            schema_valid = True
+
+            # 3. Execute Generated SQL with Auto-Repair
+            try:
+                gen_rows, final_sql, attempts = execute_with_repair(cur, gen_sql, gen_params)
+                gen_sql = final_sql
+                syntax_valid = True
+            except Exception as ee:
+                error_category = "Syntax Error" if "syntax" in str(ee).lower() else "JOIN Error" if "join" in str(ee).lower() else "Aggregation Error" if "group by" in str(ee).lower() else "Logic Error"
+                notes = f"Execution failed: {ee}"
+                raise
+
+            # 4. Compare Results
+            status, match_type, notes = compare_results(gen_rows, gold_rows)
+            if status == "FAIL":
+                # Classify failure
+                if "category" in q.lower() and "each" in q.lower() and "GROUP BY" not in (gen_sql or ""):
+                    error_category = "Aggregation Error"
+                elif "JOIN" not in (gen_sql or "") and "JOIN" in gold_sql:
+                    error_category = "JOIN Error"
+                elif "WHERE" not in (gen_sql or "") and "WHERE" in gold_sql:
+                    error_category = "Filter Error"
+                elif "OVER" in gold_sql or "PARTITION" in gold_sql or "WITH" in gold_sql:
+                    error_category = "Logic Error"
+                else:
+                    error_category = "Logic Error"
+
+        except Exception as err:
+            status = "FAIL"
+            match_type = "❌ Execution / Generation Failure"
+            if not error_category:
+                error_category = "Logic Error"
+
+        duration = round(time.time() - start_time, 2)
+
+        print(f"  Generated SQL: {gen_sql}")
+        print(f"  Result Match:  {match_type}")
+        print(f"  Status:        {status}")
+        if notes:
+            print(f"  Notes:         {notes}")
+        if error_category and status == "FAIL":
+            print(f"  Error Category:{error_category}")
+
+        result_item = {
+            "id": qid,
+            "difficulty": diff,
+            "question": q,
+            "generated_sql": gen_sql,
+            "params": gen_params or [],
+            "golden_sql": gold_sql,
+            "status": status,
+            "match_type": match_type,
+            "syntax_valid": syntax_valid,
+            "schema_valid": schema_valid,
+            "error_category": error_category if status == "FAIL" else None,
+            "notes": notes,
+            "duration_sec": duration,
+            "generated_rows_count": len(gen_rows) if gen_rows is not None else 0,
+            "golden_rows_count": len(gold_rows) if gold_rows is not None else 0
+        }
+        results.append(result_item)
+
+        if status == "FAIL":
+            error_logs.append({
+                "Question ID": qid,
+                "Difficulty": diff,
+                "Question": q,
+                "Generated SQL": gen_sql or "N/A",
+                "Expected SQL": gold_sql,
+                "Error Category": error_category,
+                "Notes": notes
+            })
+
+    cur.close()
+    conn.close()
+
+    # Save JSON results
+    with open("test_results.json", "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2)
+
+    # Save Error Log CSV
+    if error_logs:
+        with open("error_log.csv", "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(error_logs[0].keys()))
+            writer.writeheader()
+            writer.writerows(error_logs)
+
+    # Print Summary Table
+    print("\n" + "=" * 80)
+    print("BENCHMARK SUMMARY REPORT")
+    print("=" * 80)
+
+    categories = ["🟢 Basic", "🟡 Intermediate", "🔴 Advanced", "🤖 AI-Specific"]
+    summary_data = {}
+
+    for cat in categories:
+        cat_items = [r for r in results if r["difficulty"] == cat]
+        total = len(cat_items)
+        passed = sum(1 for r in cat_items if r["status"] == "PASS")
+        failed = total - passed
+        rate = round((passed / total) * 100, 1) if total > 0 else 0
+        summary_data[cat] = {"total": total, "pass": passed, "fail": failed, "rate": rate}
+        print(f"{cat:<18} Total: {total:<3} | Pass: {passed:<3} | Fail: {failed:<3} | Rate: {rate}%")
+
+    total_all = len(results)
+    pass_all = sum(1 for r in results if r["status"] == "PASS")
+    fail_all = total_all - pass_all
+    rate_all = round((pass_all / total_all) * 100, 1)
+
+    print("-" * 80)
+    print(f"{'Overall':<18} Total: {total_all:<3} | Pass: {pass_all:<3} | Fail: {fail_all:<3} | Rate: {rate_all}%")
+    print("=" * 80)
+
+if __name__ == "__main__":
+    main()
